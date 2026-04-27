@@ -18,7 +18,7 @@ export class Indexer {
     this.graph = new GraphStore(db);
   }
 
-  indexFile(filePath: string): void {
+  indexFile(filePath: string, force = false): void {
     const absPath = path.isAbsolute(filePath)
       ? filePath
       : path.join(this.workspacePath, filePath);
@@ -39,7 +39,7 @@ export class Indexer {
       .prepare(`SELECT content_hash FROM tracked_files WHERE path = ?`)
       .get(relPath) as { content_hash: string } | undefined;
 
-    if (tracked && tracked.content_hash === hash) return;
+    if (!force && tracked && tracked.content_hash === hash) return;
 
     const result = parseFile(content, absPath);
     if (!result) return;
@@ -134,7 +134,7 @@ export class Indexer {
     return nodeId;
   }
 
-  indexWorkspace(): { indexed: number; skipped: number } {
+  indexWorkspace(force = false): { indexed: number; skipped: number } {
     let indexed = 0;
     let skipped = 0;
 
@@ -151,7 +151,7 @@ export class Indexer {
           walk(fullPath);
         } else if (entry.isFile() && isSupportedFile(entry.name)) {
           try {
-            this.indexFile(fullPath);
+            this.indexFile(fullPath, force);
             indexed++;
           } catch {
             skipped++;

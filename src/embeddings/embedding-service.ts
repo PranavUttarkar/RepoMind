@@ -12,6 +12,8 @@ export class EmbeddingService {
   private store: VectorStore;
   private queue: Array<{ relPath: string; symbols: ParsedSymbol[] }> = [];
   private draining = false;
+  private accepting = true;
+  private idleWaiters: Array<() => void> = [];
 
   constructor(private db: Database.Database) {
     this.store = new VectorStore(db);
@@ -30,9 +32,18 @@ export class EmbeddingService {
 
   scheduleFileSymbols(relPath: string, symbols: ParsedSymbol[]): void {
     if (this.isDisabled()) return;
+    if (!this.accepting) return;
     if (symbols.length === 0) return;
     this.queue.push({ relPath, symbols });
     void this.drain();
+  }
+
+  async shutdown(discardQueued = false): Promise<void> {
+    this.accepting = false;
+    if (discardQueued) {
+      this.queue = [];
+    }
+    await this.waitForIdle();
   }
 
   private async drain(): Promise<void> {
@@ -49,6 +60,7 @@ export class EmbeddingService {
       );
     } finally {
       this.draining = false;
+      this.notifyIdleIfReady();
       if (this.queue.length > 0) void this.drain();
     }
   }
@@ -86,5 +98,20 @@ export class EmbeddingService {
 
   embeddingCount(): number {
     return this.store.count();
+  }
+
+  private async waitForIdle(): Promise<void> {
+    if (!this.draining && this.queue.length === 0) return;
+    await new Promise<void>((resolve) => {
+      this.idleWaiters.push(resolve);
+    });
+  }
+
+  private notifyIdleIfReady(): void {
+    if (this.draining || this.queue.length > 0) return;
+    const waiters = this.idleWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
   }
 }

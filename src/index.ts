@@ -54,7 +54,7 @@ program
     const db = getDb(workspacePath);
     const embeddings = new EmbeddingService(db);
     const indexer = new Indexer(db, workspacePath, embeddings);
-    const result = indexer.indexWorkspace();
+    const result = indexer.indexWorkspace(true);
     console.log(`Indexed ${result.indexed} files (${result.skipped} skipped)\n`);
 
     const { GraphStore } = await import("./db/graph.js");
@@ -62,6 +62,7 @@ program
     const stats = graph.getStats();
     console.log(`Graph built: ${stats.nodes} nodes, ${stats.edges} edges across ${stats.files} files`);
 
+    await embeddings.shutdown();
     closeDb();
 
     console.log("\n✅ RepoMind initialized!\n");
@@ -113,16 +114,22 @@ program
     const transport = new StdioServerTransport();
     await server.connect(transport);
 
-    process.on("SIGINT", () => {
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       watcher.stop();
+      await embeddings.shutdown(true);
       closeDb();
       process.exit(0);
+    };
+
+    process.on("SIGINT", () => {
+      void shutdown();
     });
 
     process.on("SIGTERM", () => {
-      watcher.stop();
-      closeDb();
-      process.exit(0);
+      void shutdown();
     });
   });
 
@@ -171,6 +178,30 @@ program
   });
 
 program
+  .command("reindex")
+  .description("Force a full workspace re-index")
+  .option("-p, --path <path>", "Workspace path", process.cwd())
+  .action(async (opts) => {
+    const workspacePath = path.resolve(opts.path);
+    const db = getDb(workspacePath);
+    const embeddings = new EmbeddingService(db);
+    const indexer = new Indexer(db, workspacePath, embeddings);
+
+    console.log("Running full re-index...");
+    const result = indexer.indexWorkspace(true);
+    console.log(`Indexed ${result.indexed} files (${result.skipped} skipped)\n`);
+
+    const { GraphStore } = await import("./db/graph.js");
+    const graph = new GraphStore(db);
+    const stats = graph.getStats();
+    console.log(`Graph now: ${stats.nodes} nodes, ${stats.edges} edges across ${stats.files} files`);
+
+    await embeddings.shutdown();
+    closeDb();
+    console.log("\n✅ Re-index complete.");
+  });
+
+program
   .command("dashboard")
   .description("Local web UI for the state ledger and semantic search (default http://127.0.0.1:3000)")
   .option("-p, --path <path>", "Workspace path", process.cwd())
@@ -185,10 +216,20 @@ program
     httpServer.listen(port, "127.0.0.1", () => {
       console.log(`RepoMind dashboard: http://127.0.0.1:${port}`);
     });
-    process.on("SIGINT", () => {
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       httpServer.close();
+      await embeddings.shutdown(true);
       closeDb();
       process.exit(0);
+    };
+    process.on("SIGINT", () => {
+      void shutdown();
+    });
+    process.on("SIGTERM", () => {
+      void shutdown();
     });
   });
 

@@ -1,6 +1,8 @@
 # RepoMind
 
-**RepoMind** is a local [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server that gives coding agents **persistent, structured memory** of a repository: a navigable code graph, a durable **state ledger** of issues and fix attempts, and optional **semantic search** over indexed symbols. It is designed to mitigate repeated failed fixes and token-inefficient file loading—the “AI death loop”—by keeping state on disk across sessions and exposing it through a small, well-defined tool API.
+**RepoMind** is a local [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server built for **cybersecurity-oriented code workflows**. It gives coding agents **persistent, structured security memory** of a repository: a navigable code graph for attack-surface mapping, a durable **state ledger** of findings and remediation attempts, and optional **semantic search** over indexed symbols for threat hunting and secure code review.
+
+It is designed to mitigate repeated failed fixes and token-inefficient file loading while improving security triage quality by keeping state on disk across sessions and exposing it through a small, well-defined tool API.
 
 This document describes the system’s behavior, architecture, and usage.
 
@@ -8,14 +10,14 @@ This document describes the system’s behavior, architecture, and usage.
 
 ## 1. Motivation
 
-Large language model agents in IDEs typically rely on a limited context window and ephemeral chat history. When a bug fix fails, the model may forget prior attempts, re-apply the same change, or read entire files when only a single function is relevant. RepoMind addresses this by:
+Large language model agents in IDEs typically rely on a limited context window and ephemeral chat history. In security analysis and incident-response style debugging, this can lead to repeated dead ends: the model may forget prior mitigation attempts, re-apply ineffective patches, or read entire files when only a vulnerable function is relevant. RepoMind addresses this by:
 
-1. **Structural retrieval** — Summaries of files, types, and symbols with relationships (imports, containment), so agents can plan before loading code.
-2. **Ledger-backed memory** — Issues, attempts, and architectural rules stored in SQLite, surviving “clear chat” or new sessions.
-3. **Targeted code slices** — Returning only the requested function or line range instead of whole files.
-4. **Semantic retrieval (optional)** — Local embeddings over symbol text for natural-language queries when keyword search is insufficient.
+1. **Structural retrieval** — Summaries of files, types, and symbols with relationships (imports, containment), so agents can map potential risk paths before loading code.
+2. **Ledger-backed memory** — Security issues, remediation attempts, and guardrail rules stored in SQLite, surviving “clear chat” or new sessions.
+3. **Targeted code slices** — Returning only the requested function or line range for focused vulnerability analysis.
+4. **Semantic retrieval (optional)** — Local embeddings over symbol text for natural-language security queries when keyword search is insufficient.
 
-Everything runs **on the developer’s machine**; no cloud index is required for core operation.
+Everything runs **on the developer’s machine**; no cloud index is required for core operation, helping teams keep sensitive source and findings local.
 
 ---
 
@@ -27,31 +29,31 @@ At a high level:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                        MCP host (IDE / Claude)                       │
+│                        MCP host (IDE / Claude)                      │
 └───────────────────────────────┬─────────────────────────────────────┘
                                 │ stdio (MCP)
 ┌───────────────────────────────▼─────────────────────────────────────┐
-│  RepoMind process                                                    │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────────┐  │
-│  │ MCP server   │  │ Indexer      │  │ File watcher (chokidar)  │  │
-│  │ (tools)      │──│ parsers      │  │ debounced re-index       │  │
-│  └──────┬───────┘  └──────┬───────┘  └──────────────────────────┘  │
-│         │                 │                                           │
-│         │         ┌───────▼───────────────────────────────────────┐  │
-│         │         │ Embedding service (optional, background)       │  │
-│         │         │ @xenova/transformers — MiniLM vectors        │  │
-│         │         └───────┬───────────────────────────────────────┘  │
-│         │                 │                                           │
-│         └────────┬────────┴──────────────────────────────────────────┘
-│                  │
-│                  ▼
-│         ┌────────────────────────────────────────┐
-│         │ SQLite (WAL) — .repomind/repomind.db    │
-│         │ • Graph (nodes/edges)                    │
-│         │ • Ledger (issues, attempts, rules)     │
-│         │ • FTS5 (ledger search)                 │
-│         │ • code_embeddings (vectors)            │
-│         └────────────────────────────────────────┘
+│  RepoMind process                                                   │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────────┐   │
+│  │ MCP server   │  │ Indexer      │  │ File watcher (chokidar)  │   │
+│  │ (tools)      │──│ parsers      │  │ debounced re-index       │   │
+│  └──────┬───────┘  └──────┬───────┘  └──────────────────────────┘   │
+│         │                 │                                         │
+│         │         ┌───────▼───────────────────────────────────────┐ │
+│         │         │ Embedding service (optional, background)      │ │
+│         │         │ @xenova/transformers — MiniLM vectors         │ │
+│         │         └───────┬───────────────────────────────────────┘ │
+│         │                 │                                         │
+│         └────────┬────────┘                                         |
+│                  │                                                  |
+│                  ▼                                                  |
+│         ┌────────────────────────────────────────┐                  |
+│         │ SQLite (WAL) — .repomind/repomind.db   │                  |
+│         │ • Graph (nodes/edges)                  │                  |
+│         │ • Ledger (issues, attempts, rules)     │                  |
+│         │ • FTS5 (ledger search)                 │                  |
+│         │ • code_embeddings (vectors)            │                  |
+│         └────────────────────────────────────────┘                  |
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -63,11 +65,13 @@ At a high level:
 
 The implementation uses a **single SQLite database** rather than separate graph or vector servers, to minimize operational footprint.
 
-| Subsystem | Role |
-|-----------|------|
-| **Structural graph** | Tables for **nodes** (files, classes, functions, methods, interfaces, etc.) and **edges** (imports, calls, `contains`, etc.). Populated by language-specific parsers. |
-| **State ledger** | **Issues**, **attempts** (with outcomes), and **architectural rules**. FTS5 backs keyword search over ledger text; issues support short-ID resolution for convenience. |
-| **Semantic index** | Table **code_embeddings** stores normalized embedding vectors (BLOB) per symbol chunk, computed asynchronously after a successful parse. Search uses cosine similarity via dot product on normalized vectors. |
+
+| Subsystem            | Role                                                                                                                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Structural graph** | Tables for **nodes** (files, classes, functions, methods, interfaces, etc.) and **edges** (imports, calls, `contains`, etc.). Populated by language-specific parsers.                                         |
+| **State ledger**     | **Security issues**, **remediation attempts** (with outcomes), and **defensive architectural rules**. FTS5 backs keyword search over ledger text; issues support short-ID resolution for convenience.          |
+| **Semantic index**   | Table **code_embeddings** stores normalized embedding vectors (BLOB) per symbol chunk, computed asynchronously after a successful parse. Search uses cosine similarity via dot product on normalized vectors. |
+
 
 Foreign keys and WAL mode keep updates consistent; the ledger FTS index is maintained when entities are inserted or removed.
 
@@ -90,7 +94,7 @@ Supported extensions include JavaScript/TypeScript, Python, Go, Rust, and Java (
 
 ### 3.5 Active context compression
 
-When an issue accumulates **three or more failed attempts**, a **compression pass** can collapse raw attempts into a **single rule** and mark the issue blocked (implementation details in `src/compression.ts`). The default rule text is **deterministic**; a commented path is provided to swap in **LLM-generated** summaries (e.g. OpenAI-compatible APIs) for richer prose—see source comments for the exact switch-over steps.
+When an issue accumulates **three or more failed remediation attempts**, a **compression pass** can collapse raw attempts into a **single defensive rule** and mark the issue blocked (implementation details in `src/compression.ts`). The default rule text is **deterministic**; a commented path is provided to swap in **LLM-generated** summaries (e.g. OpenAI-compatible APIs) for richer prose—see source comments for the exact switch-over steps.
 
 ### 3.6 MCP surface
 
@@ -100,17 +104,19 @@ Tools are registered with the official TypeScript MCP SDK (`@modelcontextprotoco
 
 ## 4. MCP tools reference
 
-| Tool | Description |
-|------|-------------|
-| `get_architecture_map` | Resolve a symbol or file name to a **skeleton**: file, type, lines, contained symbols, import edges where modeled. |
-| `query_state_ledger` | **FTS-backed** search over issues, attempts, and rules by keyword or phrase. |
-| `record_attempt` | Append an attempt to an issue (create issue if needed); triggers compression checks; may **block** further failed attempts after repeated failures. |
-| `request_code_block` | Return a **symbol slice** or explicit line range from a file path (workspace-relative or absolute). |
-| `create_issue` | Create a tracked issue with optional description and related file paths. |
-| `add_rule` | Insert a durable architectural rule surfaced in ledger queries. |
-| `reindex` | Full workspace re-index; reports graph and embedding counts (embeddings may still be processing in the background). |
-| `semantic_search_code` | Natural-language search over **indexed symbol embeddings** (disabled when `REPOMIND_DISABLE_EMBEDDINGS=1`). |
-| `get_status` | Summary: graph stats, embedding count, open issues, rules. |
+
+| Tool                   | Description                                                                                                                                         |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_architecture_map` | Resolve a symbol or file name to a **skeleton**: file, type, lines, contained symbols, import edges where modeled. Useful for attack-surface mapping. |
+| `query_state_ledger`   | **FTS-backed** search over security issues, remediation attempts, and rules by keyword or phrase.                                                     |
+| `record_attempt`       | Append a remediation attempt to an issue (create issue if needed); triggers compression checks; may **block** further failed attempts after repeats. |
+| `request_code_block`   | Return a **symbol slice** or explicit line range from a file path (workspace-relative or absolute) for targeted review.                             |
+| `create_issue`         | Create a tracked security issue with optional description and related file paths.                                                                     |
+| `add_rule`             | Insert a durable security or architecture rule surfaced in ledger queries.                                                                            |
+| `reindex`              | Full workspace re-index; reports graph and embedding counts (embeddings may still be processing in the background).                                 |
+| `semantic_search_code` | Natural-language search over **indexed symbol embeddings** for threat-oriented code discovery (disabled when `REPOMIND_DISABLE_EMBEDDINGS=1`).       |
+| `get_status`           | Summary: graph stats, embedding count, open issues, rules.                                                                                          |
+
 
 **Recommended agent protocol (conceptual):** query the ledger before substantive edits; use `get_architecture_map` / `semantic_search_code` to narrow scope; use `request_code_block` for edits; record outcomes with `record_attempt` after verification.
 
@@ -131,14 +137,126 @@ The CLI entry point is `dist/index.js` (see `package.json` `bin`).
 
 ---
 
+## 5.1 Step-by-step quickstart (Cursor, local machine)
+
+If you want a single checklist from "fresh clone" to "usable in Cursor", follow this sequence.
+
+1. **Clone and install**
+
+   ```bash
+   git clone <repository-url>
+   cd RepoMind
+   npm install
+   ```
+
+2. **Build the project**
+
+   ```bash
+   npm run build
+   ```
+
+   What this does:
+   - Compiles TypeScript into `dist/`.
+   - Produces `dist/index.js` (the CLI + MCP entry point).
+
+   Quick verification:
+   - Confirm the file exists: `dist/index.js`.
+
+3. **Initialize RepoMind database for your target workspace**
+
+   For this repository itself:
+
+   ```bash
+   node dist/index.js init --path "C:/Users/prana/OneDrive/Desktop/RepoMind"
+   ```
+
+   What this does:
+   - Creates `.repomind/repomind.db` inside the workspace.
+   - Runs the first full index.
+
+   Quick verification:
+   - `.repomind/repomind.db` exists in the target workspace.
+   - Command output reports indexing finished.
+
+4. **Add MCP server config in Cursor**
+
+   Put this in `~/.cursor/mcp.json` (Windows example shown):
+
+   ```json
+   {
+     "mcpServers": {
+       "repomind": {
+         "command": "node",
+         "args": [
+           "C:/Users/prana/OneDrive/Desktop/RepoMind/dist/index.js",
+           "serve",
+           "--path",
+           "C:/Users/prana/OneDrive/Desktop/RepoMind"
+         ]
+       }
+     }
+   }
+   ```
+
+   Important:
+   - First path must be the actual built `dist/index.js`.
+   - `--path` must be the workspace root that contains `.repomind/`.
+
+5. **Reload Cursor so MCP config is picked up**
+
+   - Close and reopen Cursor (or use the command to reload window).
+   - Open your project workspace again.
+
+6. **Confirm RepoMind is available**
+
+   In Cursor agent chat, ask for a RepoMind tool call such as:
+   - "Run `get_status` from RepoMind"
+   - "Run `get_architecture_map` for symbol `<your symbol>`"
+
+   If this succeeds, MCP wiring is complete.
+
+7. **First useful workflow after setup**
+
+   - Before changing code: query history/rules with `query_state_ledger`.
+   - Narrow scope with `get_architecture_map` or `semantic_search_code`.
+   - Pull only the needed code with `request_code_block`.
+   - After trying a fix and testing: store outcome with `record_attempt`.
+
+8. **When code changes, re-index**
+
+   - Incremental updates happen while serving (watcher).
+   - If things feel stale, force refresh:
+
+   ```bash
+   node dist/index.js reindex --path "C:/Users/prana/OneDrive/Desktop/RepoMind"
+   ```
+
+9. **Optional: run dashboard for manual inspection**
+
+   ```bash
+   node dist/index.js dashboard --path "C:/Users/prana/OneDrive/Desktop/RepoMind" --port 3000
+   ```
+
+   Then open `http://127.0.0.1:3000`.
+
+10. **Common setup mistakes**
+    - Running `serve` before `npm run build` (missing `dist/index.js`).
+    - Wrong `--path` (points to a different folder than intended).
+    - Editing `mcp.json` but not reloading Cursor.
+    - No `.repomind/repomind.db` because `init` was never run.
+
+---
+
 ## 6. CLI commands
 
-| Command | Purpose |
-|---------|---------|
-| `repomind init [--path <dir>]` | Create `.repomind/`, run first full index, print sample MCP config. |
-| `repomind serve [--path <dir>]` | Start the **MCP server** on stdio (use this in IDE MCP settings). |
-| `repomind status [--path <dir>]` | Print graph statistics and open ledger items. |
-| `repomind dashboard [--path <dir>] [--port <n>]` | Start the **local web UI** (default `http://127.0.0.1:3000`). |
+
+| Command                                          | Purpose                                                             |
+| ------------------------------------------------ | ------------------------------------------------------------------- |
+| `repomind init [--path <dir>]`                   | Create `.repomind/`, run first full index, print sample MCP config. |
+| `repomind serve [--path <dir>]`                  | Start the **MCP server** on stdio (use this in IDE MCP settings).   |
+| `repomind status [--path <dir>]`                 | Print graph statistics and open ledger items.                       |
+| `repomind dashboard [--path <dir>] [--port <n>]` | Start the **local web UI** (default `http://127.0.0.1:3000`).       |
+
 
 Examples:
 
@@ -176,16 +294,18 @@ Add to `.cursor/mcp.json` (or the project-level equivalent):
 
 Merge the same `command` / `args` structure into `claude_desktop_config.json` under `mcpServers.repomind`.
 
-The **`--path`** argument must point at the **root of the project** you want indexed (the directory containing `.repomind` after `init`).
+The `**--path**` argument must point at the **root of the project** you want indexed (the directory containing `.repomind` after `init`).
 
 ---
 
 ## 8. Configuration and environment
 
-| Variable | Effect |
-|----------|--------|
+
+| Variable                        | Effect                                                                                                                 |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `REPOMIND_DISABLE_EMBEDDINGS=1` | Skips embedding generation and semantic search; graph and ledger unchanged. Useful for CI or constrained environments. |
-| `REPOMIND_EMBEDDING_MODEL` | Override the default `Xenova/all-MiniLM-L6-v2` transformer model id for `@xenova/transformers`. |
+| `REPOMIND_EMBEDDING_MODEL`      | Override the default `Xenova/all-MiniLM-L6-v2` transformer model id for `@xenova/transformers`.                        |
+
 
 Embedding models are downloaded on first use to the local Hugging Face cache (typical size on the order of tens of megabytes for MiniLM).
 
@@ -208,7 +328,7 @@ Add `.repomind/` to `.gitignore` if the ledger should not be committed (default 
 
 ## 10. Web dashboard
 
-The dashboard exposes read-only and simple mutating operations over HTTP: **summary**, **issues** (including status updates), **rules** (create/delete), and **semantic search** against the same database as the MCP server. Run it only on trusted networks; it binds to **127.0.0.1** by default.
+The dashboard exposes read-only and simple mutating operations over HTTP: **summary**, **security issues** (including status updates), **rules** (create/delete), and **semantic search** against the same database as the MCP server. Run it only on trusted networks; it binds to **127.0.0.1** by default.
 
 ---
 
@@ -252,4 +372,4 @@ MIT — see repository metadata.
 
 ## 15. Citing or referencing
 
-If you describe RepoMind in documentation or papers, you may refer to it as a **local MCP server for repository memory**, combining **structural code indexing**, a **SQLite ledger**, and **optional neural embeddings** for semantic symbol retrieval.
+If you describe RepoMind in documentation or papers, you may refer to it as a **local MCP server for cybersecurity-focused repository memory**, combining **structural code indexing**, a **SQLite security ledger**, and **optional neural embeddings** for semantic symbol retrieval.
